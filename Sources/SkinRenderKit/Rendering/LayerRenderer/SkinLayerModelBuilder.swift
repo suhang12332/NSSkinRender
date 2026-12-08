@@ -225,7 +225,10 @@ enum SkinLayerModelBuilder {
     let s = sides[side]
     let spec = part.specs[side]
     let u = s.u * part.size, v = s.v * part.size
-    let origin = part.center + s.normal * part.size / 2 - (u + v) / 2
+    let half: Float = 0.5
+    let normalOffset = (s.normal * part.size) * half
+    let uvOffset = (u + v) * half
+    let origin = part.center + normalOffset - uvOffset
 
     // Bottom faces are stored upside down; `rotate180` (the cape's bottom) turns them around
     guard let texture = bitmap.faceTexture(spec.rect, mirrorX: spec.rotate180, mirrorY: spec.face == .bottom) else {
