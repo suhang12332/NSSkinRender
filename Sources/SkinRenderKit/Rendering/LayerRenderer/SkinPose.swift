@@ -20,6 +20,8 @@ enum SkinPose {
   static let idleCycle = CharacterDimensions.Animation.idleCycleDuration
   static let capeSegments: [TimeInterval] = [2.0, 1.5, 2.0, 1.5]
   static var capeCycle: TimeInterval { capeSegments.reduce(0, +) }
+  /// Scales the idle keyframe rotations/offsets. The cape sway is left unchanged.
+  static let idleAmplitudeScale: Float = 1.5
 
   // MARK: Timing
 
@@ -84,14 +86,17 @@ enum SkinPose {
     guard let keys = idleKeys[bone], let first = keys.first, let last = keys.last else { return (.zero, .zero) }
     var t = time.truncatingRemainder(dividingBy: idleCycle)
     if t < 0 { t += idleCycle }
-    if t <= first.time { return (first.rotation, first.position) }
-    if t >= last.time { return (last.rotation, last.position) }
+    if t <= first.time { return (first.rotation * idleAmplitudeScale, first.position * idleAmplitudeScale) }
+    if t >= last.time { return (last.rotation * idleAmplitudeScale, last.position * idleAmplitudeScale) }
     for (a, b) in zip(keys, keys.dropFirst()) where t <= b.time {
       let x = Float((t - a.time) / (b.time - a.time))
       let k = x * x * (3 - 2 * x)
-      return (a.rotation + (b.rotation - a.rotation) * k, a.position + (b.position - a.position) * k)
+      return (
+        (a.rotation + (b.rotation - a.rotation) * k) * idleAmplitudeScale,
+        (a.position + (b.position - a.position) * k) * idleAmplitudeScale
+      )
     }
-    return (last.rotation, last.position)
+    return (last.rotation * idleAmplitudeScale, last.position * idleAmplitudeScale)
   }
 
   /// Z·Y·X euler rotation, the order the idle keyframes were authored in

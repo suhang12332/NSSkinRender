@@ -30,6 +30,43 @@ final class CharacterLayerView: NSView {
     var shadow: CALayer?
     init(base: CALayer) { self.base = base }
   }
+  /// Shadow masks keyed by model generation + plan signature. They depend only on the poses,
+  /// not on the eye, so camera relights can reuse them.
+  private final class ShadowCache {
+    private var masks: [String: [Int: [CGImage]]] = [:]
+    private let lock = NSLock()
+    func masks(for key: String, compute: () -> [Int: [CGImage]]) -> [Int: [CGImage]] {
+      lock.lock()
+      if let cached = masks[key] { lock.unlock(); return cached }
+      lock.unlock()
+      let value = compute()
+      lock.lock()
+      masks[key] = value
+      lock.unlock()
+      return value
+    }
+    func cachedMasks(for key: String) -> [Int: [CGImage]]? {
+      lock.lock()
+      defer { lock.unlock() }
+      return masks[key]
+    }
+    /// Drop entries that no current plan can use, so switching animations doesn't keep old
+    /// masks alive until the next skin change.
+    func prune(keeping signatures: Set<String>, generation: Int) {
+      let prefix = "\(generation)-"
+      lock.lock()
+      defer { lock.unlock() }
+      masks = masks.filter { key, _ in
+        guard key.hasPrefix(prefix) else { return false }
+        return signatures.contains(String(key.dropFirst(prefix.count)))
+      }
+    }
+    func removeAll() {
+      lock.lock()
+      masks.removeAll()
+      lock.unlock()
+    }
+  }
   private var faceLayers: [FaceLayers] = []
   /// Poses of the last bake, used to hide faces turned away from the camera
   private var visibilityPlans: [SkinBakePlan] = []
@@ -42,6 +79,8 @@ final class CharacterLayerView: NSView {
   private var baker: SkinLightingBaker?
   private(set) var state = SkinAnimationState()
   private var occlusionCache: [String: SkinOcclusion] = [:]
+  private let shadowCache = ShadowCache()
+  private var modelGeneration = 0
   private var bakeGeneration = 0
   private let bakeQueue = DispatchQueue(label: "SkinRenderKit.layerBake", qos: .userInitiated)
 
@@ -128,7 +167,9 @@ final class CharacterLayerView: NSView {
     let first = self.model == nil
     self.model = model
     self.baker = model.map { SkinLightingBaker(model: $0) }
+    modelGeneration &+= 1
     occlusionCache.removeAll()
+    shadowCache.removeAll()
     if let model, first {
       camera = model.camera
       let offset = model.camera.position - model.camera.target
@@ -300,12 +341,17 @@ final class CharacterLayerView: NSView {
     bakeGeneration += 1
     let generation = bakeGeneration
     let plans = plans()
+    let planSignatures = Set(plans.map(\.signature))
+    occlusionCache = occlusionCache.filter { planSignatures.contains($0.key) }
+    shadowCache.prune(keeping: planSignatures, generation: modelGeneration)
     visibilityPlans = plans
     updateVisibility()
     let eye = self.eye
     let cache = occlusionCache
     let shadows = baker.shadowStrength > 0
     let needsShadowWork = shadows && plans.contains { cache[$0.signature] == nil }
+    let shadowCache = self.shadowCache
+    let shadowGeneration = modelGeneration
 
     /// Lighting of every plan, baking the shadows that aren't cached yet
     let bake = { () -> (occlusions: [String: SkinOcclusion], appearances: [[Int: SkinFaceAppearance]]) in
@@ -316,7 +362,14 @@ final class CharacterLayerView: NSView {
           occlusion = SkinLayerBake.occlusion(plan: plan, baker: baker)
           occlusions[plan.signature] = occlusion
         }
-        return SkinLayerBake.appearances(plan: plan, planIndex: i, baker: baker, occlusion: occlusion, eye: eye)
+        let masks: [Int: [CGImage]]? = occlusion.map { occ in
+          shadowCache.masks(for: "\(shadowGeneration)-\(plan.signature)") {
+            SkinLayerBake.shadowMasks(plan: plan, baker: baker, occlusion: occ)
+          }
+        }
+        return SkinLayerBake.appearances(
+          plan: plan, planIndex: i, baker: baker, occlusion: occlusion, shadows: masks, eye: eye
+        )
       }
       return (occlusions, appearances)
     }
@@ -330,7 +383,13 @@ final class CharacterLayerView: NSView {
 
     // New poses of a character already on screen: show their lighting right away, shadows follow
     apply(plans: plans, appearances: plans.enumerated().map { i, plan in
-      SkinLayerBake.appearances(plan: plan, planIndex: i, baker: baker, occlusion: cache[plan.signature], eye: eye)
+      let occlusion = cache[plan.signature]
+      let masks = occlusion.flatMap { _ in
+        shadowCache.cachedMasks(for: "\(shadowGeneration)-\(plan.signature)")
+      }
+      return SkinLayerBake.appearances(
+        plan: plan, planIndex: i, baker: baker, occlusion: occlusion, shadows: masks, eye: eye
+      )
     })
     bakeQueue.async { [weak self] in
       let result = bake()

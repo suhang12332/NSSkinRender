@@ -35,6 +35,8 @@ final class SkinLightingBaker {
   private let penumbra: Float = 0.08
   /// Mask resolution per texel (edges are refined adaptively, see `occlusion(pose:faces:)`)
   static let maskScale = 4
+  /// Samples in the soft-shadow kernel: the center plus four points on a ring.
+  static let shadowKernelSampleCount = 5
 
   init(model: SkinLayerModel) {
     self.model = model
@@ -70,6 +72,21 @@ final class SkinLightingBaker {
     face.isPhong || model.lights.contains { $0.kind == .omni }
   }
 
+  /// The main light's self shadowing for a face at one pose. Independent of the eye.
+  func selfShadow(face: SkinFace, pose: SkinPoseSample) -> Float {
+    let m = pose.world[face.bone] ?? matrix_identity_float4x4
+    let n4 = m * SIMD4<Float>(face.normal, 0)
+    return selfShadow(normal: simd_normalize(SIMD3<Float>(n4.x, n4.y, n4.z)))
+  }
+
+  private func selfShadow(normal n: SIMD3<Float>) -> Float {
+    guard let shadowLight else { return 0 }
+    let ndl = simd_dot(n, shadowLight.toLight)
+    // Faces turned away from the light are behind the shadow map's front surface; lit faces
+    // still pick up some PCF darkening at grazing angles (measured against SceneKit).
+    return ndl <= 0.02 ? 1 : min(0.24, max(0.07, 0.24 - max(0, ndl - 0.57)))
+  }
+
   /// Light at `point` (bone space, default the face center)
   func light(face: SkinFace, pose: SkinPoseSample, eye: SIMD3<Float>, at point: SIMD3<Float>? = nil) -> SkinFaceLight {
     let m = pose.world[face.bone] ?? matrix_identity_float4x4
@@ -96,14 +113,7 @@ final class SkinLightingBaker {
       }
     }
 
-    var selfShadow: Float = 0
-    if let shadowLight {
-      let ndl = simd_dot(n, shadowLight.toLight)
-      // Faces turned away from the light are behind the shadow map's front surface; lit faces
-      // still pick up some PCF darkening at grazing angles (measured against SceneKit).
-      selfShadow = ndl <= 0.02 ? 1 : min(0.24, max(0.07, 0.24 - max(0, ndl - 0.57)))
-    }
-    return SkinFaceLight(irradiance: irradiance, specular: specular, selfShadow: selfShadow)
+    return SkinFaceLight(irradiance: irradiance, specular: specular, selfShadow: selfShadow(normal: n))
   }
 
   // MARK: Shadows
@@ -184,7 +194,7 @@ final class SkinLightingBaker {
   }
 
   /// Fraction of the soft-shadow kernel at `p` (surface normal `n`) blocked by `quads`
-  private func occlusion(at p: SIMD3<Float>, normal n: SIMD3<Float>, frame: LightFrame, quads: [WorldQuad]) -> Float {
+  private func occlusion(at p: SIMD3<Float>, normal n: SIMD3<Float>, frame: LightFrame, quads: [WorldQuad]) -> UInt8 {
     let l = frame.toLight
     let ndl = max(0.05, simd_dot(n, l))
     var hits = 0
@@ -206,13 +216,14 @@ final class SkinLightingBaker {
         if a >= 0, a <= q.uu, b >= 0, b <= q.vv { hits += 1; break }
       }
     }
-    return Float(hits) / Float(frame.kernel.count)
+    return UInt8(hits)
   }
 
   /// Occlusion of the shadow light for every face at one pose.
   /// Textured faces get a (maskScale·w × maskScale·h) grid, row 0 at the top; others one value.
+  /// Values are hit counts in the shadow kernel (0...5), not fractions, to keep the cache small.
   /// Faces turned away from the light return nil (their self shadow already covers them).
-  func occlusion(pose: SkinPoseSample, faces indices: [Int]) -> [Int: [Float]] {
+  func occlusion(pose: SkinPoseSample, faces indices: [Int]) -> [Int: [UInt8]] {
     guard let shadowLight else { return [:] }
     let frame = LightFrame(toLight: shadowLight.toLight, penumbra: penumbra)
     let all = worldQuads(pose, frame: frame)
@@ -239,7 +250,7 @@ final class SkinLightingBaker {
     }
     var seen = [Int32](repeating: -1, count: all.count)
 
-    var result: [Int: [Float]] = [:]
+    var result: [Int: [UInt8]] = [:]
     for index in indices {
       let face = model.faces[index]
       guard let m = pose.world[face.bone] else { continue }
@@ -281,11 +292,11 @@ final class SkinLightingBaker {
       if let texture = face.texture {
         let s = Self.maskScale
         let w = texture.width * s, h = texture.height * s
-        // -1 = not computed yet
-        var values = [Float](repeating: -1, count: w * h)
-        func value(_ x: Int, _ y: Int) -> Float {
+        // 255 = not computed yet; real values are hit counts (0...5)
+        var values = [UInt8](repeating: 255, count: w * h)
+        func value(_ x: Int, _ y: Int) -> UInt8 {
           let i = y * w + x
-          if values[i] >= 0 { return values[i] }
+          if values[i] != 255 { return values[i] }
           let fu = (Float(x) + 0.5) / Float(w), fv = 1 - (Float(y) + 0.5) / Float(h)
           let v = occlusion(at: world(face.origin + face.u * fu + face.v * fv), normal: n, frame: frame, quads: quads)
           values[i] = v
@@ -307,16 +318,16 @@ final class SkinLightingBaker {
             let a = value(x0, y0)
             let uniform = a == value(x1, y0) && a == value(x0, y1) && a == value(x1, y1)
             for y in y0...y1 {
-              for x in x0...x1 where values[y * w + x] < 0 {
+              for x in x0...x1 where values[y * w + x] == 255 {
                 if uniform { values[y * w + x] = a } else { _ = value(x, y) }
               }
             }
           }
         }
         for y in 0..<h {
-          for x in 0..<w where values[y * w + x] < 0 { _ = value(x, y) }
+          for x in 0..<w where values[y * w + x] == 255 { _ = value(x, y) }
         }
-        if values.contains(where: { $0 > 0 }) { result[index] = values }
+        if values.contains(where: { $0 > 0 && $0 != 255 }) { result[index] = values }
       } else {
         let value = occlusion(at: world(face.center), normal: n, frame: frame, quads: quads)
         if value > 0 { result[index] = [value] }

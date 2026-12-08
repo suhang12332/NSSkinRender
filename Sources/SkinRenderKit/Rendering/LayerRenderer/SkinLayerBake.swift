@@ -38,8 +38,9 @@ struct SkinFaceAppearance {
   var plan: Int
 }
 
-/// Occlusion of every face for every sample of a plan
-typealias SkinOcclusion = [[Int: [Float]]]
+/// Occlusion of every face for every sample of a plan.
+/// Values are shadow-kernel hit counts (0...5), stored as bytes to keep the cache small.
+typealias SkinOcclusion = [[Int: [UInt8]]]
 
 enum SkinLayerBake {
 
@@ -66,6 +67,7 @@ enum SkinLayerBake {
     planIndex: Int,
     baker: SkinLightingBaker,
     occlusion: SkinOcclusion?,
+    shadows: [Int: [CGImage]]? = nil,
     eye: SIMD3<Float>
   ) -> [Int: SkinFaceAppearance] {
     let strength = baker.shadowStrength
@@ -75,7 +77,7 @@ enum SkinLayerBake {
     for index in plan.faces {
       let face = baker.model.faces[index]
       let lights = plan.poses.map { baker.light(face: face, pose: $0, eye: eye) }
-      let occ: [[Float]?] = (0..<samples).map { occlusion?[$0][index] }
+      let occ: [[UInt8]?] = (0..<samples).map { occlusion?[$0][index] }
 
       if let texture = face.texture {
         // Per-texel light where it changes across the face (SceneKit lights per pixel)
@@ -95,8 +97,17 @@ enum SkinLayerBake {
             return lights
           }
         }
+        // The shadow masks only depend on the poses, so callers can cache and pass them back.
+        let shadow: [CGImage]? = if let shadows {
+          shadows[index]
+        } else {
+          shadowImages(
+            texture: texture, strength: strength,
+            selfShadows: lights.map(\.selfShadow), occlusion: occ
+          )
+        }
         result[index] = textured(face: face, texture: texture, lights: lights, texelLights: texelLights,
-                                 occlusion: occ, strength: strength, plan: planIndex)
+                                 strength: strength, shadow: shadow, plan: planIndex)
         continue
       }
 
@@ -104,7 +115,9 @@ enum SkinLayerBake {
       let albedo = SIMD3(face.color.x, face.color.y, face.color.z)
       let colors: [SIMD3<Float>] = (0..<samples).map { k in
         let l = lights[k]
-        let shadow = max(l.selfShadow, occ[k]?.first ?? 0)
+        let hits = occ[k]?.first ?? 0
+        let occlusion = Float(hits) / Float(SkinLightingBaker.shadowKernelSampleCount)
+        let shadow = max(l.selfShadow, occlusion)
         return SkinColor.linearToSrgb((albedo * l.irradiance + l.specular) * (1 - strength * shadow))
       }
 
@@ -122,11 +135,10 @@ enum SkinLayerBake {
     texture: SkinFaceTexture,
     lights: [SkinFaceLight],
     texelLights: ((Int) -> [SkinFaceLight])?,
-    occlusion: [[Float]?],
     strength: Float,
+    shadow: [CGImage]?,
     plan: Int
   ) -> SkinFaceAppearance {
-    let samples = lights.count
     let w = texture.width, h = texture.height
 
     // One image per distinct lighting; neighbours with the same light share an image
@@ -159,42 +171,83 @@ enum SkinLayerBake {
       }
     }
     let base: SkinFaceAppearance.Base = images.contains { $0 !== images[0] } ? .images(images) : .image(images[0])
+    return SkinFaceAppearance(base: base, shadow: shadow, plan: plan)
+  }
 
-    // Shadow masks: extra darkening on top of the face's own self shadow
-    var shadow: [CGImage]?
-    if occlusion.contains(where: { $0 != nil }) {
-      let s = SkinLightingBaker.maskScale
-      let mw = w * s, mh = h * s
-      var images: [CGImage] = []
-      var previous: (values: [Float]?, own: Float, image: CGImage)?
-      for k in 0..<samples {
-        let selfShadow = lights[k].selfShadow
-        if let previous, previous.values == occlusion[k], previous.own == selfShadow {
-          images.append(previous.image)
-          continue
+  /// Shadow masks for every textured face of a plan. Independent of the eye.
+  static func shadowMasks(
+    plan: SkinBakePlan,
+    baker: SkinLightingBaker,
+    occlusion: SkinOcclusion
+  ) -> [Int: [CGImage]] {
+    let strength = baker.shadowStrength
+    guard strength > 0 else { return [:] }
+    var result: [Int: [CGImage]] = [:]
+    for index in plan.faces {
+      let face = baker.model.faces[index]
+      guard let texture = face.texture else { continue }
+      let selfShadows = plan.poses.map { baker.selfShadow(face: face, pose: $0) }
+      let occ: [[UInt8]?] = (0..<plan.poses.count).map { occlusion[$0][index] }
+      if let images = shadowImages(
+        texture: texture, strength: strength, selfShadows: selfShadows, occlusion: occ
+      ) {
+        result[index] = images
+      }
+    }
+    return result
+  }
+
+  /// Extra darkening on top of the face's own self shadow, one mask per sample.
+  private static func shadowImages(
+    texture: SkinFaceTexture,
+    strength: Float,
+    selfShadows: [Float],
+    occlusion: [[UInt8]?]
+  ) -> [CGImage]? {
+    guard occlusion.contains(where: { $0 != nil }) else { return nil }
+    let s = SkinLightingBaker.maskScale
+    let w = texture.width, h = texture.height
+    let mw = w * s, mh = h * s
+    let kernelSamples = SkinLightingBaker.shadowKernelSampleCount
+    var images: [CGImage] = []
+    var previous: (values: [UInt8]?, own: Float, image: CGImage)?
+    for k in 0..<selfShadows.count {
+      let selfShadow = selfShadows[k]
+      if let previous, previous.values == occlusion[k], previous.own == selfShadow {
+        images.append(previous.image)
+        continue
+      }
+      // Only the alpha channel is used; store gray+alpha (2 bytes) instead of RGBA (4 bytes).
+      var mask = [UInt8](repeating: 0, count: mw * mh * 2)
+      if let values = occlusion[k] {
+        let own = 1 - strength * selfShadow
+        // Occlusion is a fixed-kernel hit count, so only a few values exist. Precompute their
+        // darkening once instead of calling powf per texel.
+        var darkness = [Float](repeating: 0, count: kernelSamples + 1)
+        for hits in 0...kernelSamples {
+          let occ = Float(hits) / Float(kernelSamples)
+          guard occ > selfShadow else { continue }
+          let factor = (1 - strength * occ) / own
+          darkness[hits] = 1 - powf(factor, 1 / displayGamma)
         }
-        var mask = [UInt8](repeating: 0, count: mw * mh * 4)
-        if let values = occlusion[k] {
-          let own = 1 - strength * selfShadow
-          for y in 0..<mh {
-            for x in 0..<mw {
-              let occ = values[y * mw + x]
-              guard occ > selfShadow else { continue }
-              let factor = (1 - strength * occ) / own
-              let darkness = 1 - powf(factor, 1 / displayGamma)
-              let coverage = texture.alpha[(y / s) * w + x / s]
-              mask[(y * mw + x) * 4 + 3] = UInt8(max(0, min(1, darkness * coverage)) * 255 + 0.5)
-            }
+        for y in 0..<mh {
+          for x in 0..<mw {
+            let hits = Int(values[y * mw + x])
+            guard hits > 0, hits <= kernelSamples else { continue }
+            let occ = Float(hits) / Float(kernelSamples)
+            guard occ > selfShadow else { continue }
+            let dark = darkness[hits]
+            guard dark > 0 else { continue }
+            let coverage = texture.alpha[(y / s) * w + x / s]
+            mask[(y * mw + x) * 2 + 1] = UInt8(max(0, min(1, dark * coverage)) * 255 + 0.5)
           }
         }
-        let image = makeImage(&mask, mw, mh)
-        images.append(image)
-        previous = (occlusion[k], selfShadow, image)
       }
-      shadow = images
+      let image = makeMaskImage(&mask, mw, mh)
+      images.append(image)
+      previous = (occlusion[k], selfShadow, image)
     }
-
-    return SkinFaceAppearance(base: base, shadow: shadow, plan: plan)
+    return images
   }
 
   static func makeImage(_ pixels: inout [UInt8], _ w: Int, _ h: Int) -> CGImage {
@@ -202,6 +255,17 @@ enum SkinLayerBake {
     return CGImage(
       width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4,
       space: colorSpace,
+      bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+      provider: CGDataProvider(data: data)!, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+    )!
+  }
+
+  /// Black with an alpha channel. Gray+alpha is half the size of RGBA and looks the same.
+  static func makeMaskImage(_ pixels: inout [UInt8], _ w: Int, _ h: Int) -> CGImage {
+    let data = Data(pixels) as CFData
+    return CGImage(
+      width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 16, bytesPerRow: w * 2,
+      space: CGColorSpaceCreateDeviceGray(),
       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
       provider: CGDataProvider(data: data)!, decode: nil, shouldInterpolate: false, intent: .defaultIntent
     )!
