@@ -5,6 +5,9 @@
 //  Closed-form character animations (idle loop, cape sway), sampled by the layer renderer
 //  for Core Animation keyframes and lighting.
 //
+//  The idle keyframe table is derived from MineSkin PRO (AGPL-3.0, (C) Hamza Khuswan),
+//  src/core/animations/idle.json. See NOTICE at the repository root.
+//
 
 import Foundation
 import simd

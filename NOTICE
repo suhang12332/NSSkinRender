@@ -1,0 +1,38 @@
+Third-party notices for SkinRenderKit
+=====================================
+
+MineSkin PRO - idle animation keyframes
+---------------------------------------
+Source:   https://github.com/hamza512b/mineskin   (web app: https://www.mineskin.pro)
+File:     src/core/animations/idle.json
+License:  GNU Affero General Public License v3.0 (full text in LICENSE)
+Copyright (C) Hamza Khuswan (GitHub: hamza512b)
+
+SkinPose.idleKeys is a port of that keyframe table. The four animated parts, the
+keyframe times (0 / 1 / 2 / 4 s over a 4 s cycle) and the euler angles are
+identical to the upstream JSON; the only differences are the representation
+(Swift structs instead of JSON, SIMD3 instead of arrays) and the 1.5x amplitude
+scale applied at sample time in SkinPose.idle(_:at:).
+
+Modified 2026-12-09: converted to Swift, ported into the layer renderer, and the
+surrounding sampling code was rewritten for Core Animation keyframes.
+
+The rest of this repository is original work: the layer model, the Core Animation
+keyframe baking and the lighting bake. The cape sway has no counterpart among the
+upstream animation presets, which are exactly the six files in src/core/animations
+(idle, crouch, walking, running, flying, wave).
+
+No other third-party code or assets are included.
+
+License of this repository
+--------------------------
+SkinRenderKit is distributed under the GNU Affero General Public License v3.0,
+the same license as the code above, so the combined work carries a single
+license. See LICENSE. Anyone conveying this package, in source or binary form,
+must pass on both LICENSE and this NOTICE, and make the corresponding source
+available.
+
+Mojang
+------
+Minecraft is a trademark of Mojang Synergies AB. This project is not affiliated
+with, endorsed by, sponsored by, or approved by Mojang or Microsoft.
