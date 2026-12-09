@@ -16,3 +16,17 @@ A Swift Package for rendering Minecraft character skins in 3D with Core Animatio
 - `CharacterViewRepresentable`: SwiftUI wrapper for the character controller
 - `CharacterViewController`: AppKit character controller
 - `PlayerModel`: Steve / Alex model definitions
+
+## License
+
+SkinRenderKit is licensed under the [GNU Affero General Public License v3.0](LICENSE).
+
+The idle animation keyframes in `SkinPose.idleKeys` are ported from
+[MineSkin PRO](https://github.com/hamza512b/mineskin) (`src/core/animations/idle.json`), which is
+AGPL-3.0 as well. The full attribution, the exact scope of the port and the list of changes are in
+[NOTICE](NOTICE).
+
+Because this package contains AGPL-3.0 code, any project that links it must be AGPL-3.0 compatible
+and must make its corresponding source available. When you convey the package, in source or binary
+form, pass on both `LICENSE` and `NOTICE`.
+
